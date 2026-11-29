@@ -98,7 +98,32 @@ void NetSession::AddLocalUser(LocalUser *newUser) {
 
 void NetSession::AddLocalToSession(LocalUser *) {}
 void NetSession::AddRemoteToSession(RemoteUser *) {}
-void NetSession::RemoveLocalFromSession(LocalUser *) {}
+void NetSession::RemoveLocalFromSession(LocalUser *user) {
+    auto it = std::find(mUsers.begin(), mUsers.end(), user);
+    if (it != mUsers.end())
+        mUsers.erase(it);
+}
+
+// NetSession::RemoveLocalUser / GetLocalUserList — real bodies are in the
+// un-globbed network/net/NetSession.cpp; without these a dropped-out player
+// stayed in mUsers and could not rejoin. Offline subset of retail: the
+// online UserLeftMsg send and the local-host Disconnect() are omitted.
+void NetSession::RemoveLocalUser(LocalUser *user) {
+    MILO_ASSERT(user, 0x36E);
+    if (!HasUser(user))
+        return;
+    RemoveLocalFromSession(user);
+    user->Reset();
+    LocalUserLeftMsg left(user);
+    Export(left, true);
+}
+
+void NetSession::GetLocalUserList(std::vector<LocalUser *> &users) const {
+    for (User *user : mUsers) {
+        if (user->IsLocal())
+            users.push_back(user->GetLocalUser());
+    }
+}
 void NetSession::RemoveRemoteFromSession(RemoteUser *) {}
 
 // NetSession::HasUser — real body is in the un-globbed network/net/NetSession.cpp
@@ -264,7 +289,6 @@ public:
     virtual Job *PrepareRegisterHostSessionJob() { return nullptr; }
     virtual void AddLocalToSession(LocalUser *) {}
     virtual void AddRemoteToSession(RemoteUser *) {}
-    virtual void RemoveLocalFromSession(LocalUser *) {}
     virtual void RemoveRemoteFromSession(RemoteUser *) {}
     virtual void StartSession() {}
     virtual void EndSession(bool) {}
