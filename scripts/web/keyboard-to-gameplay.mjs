@@ -17,7 +17,7 @@
  * State is read from window.rb3CurrentScreen / rb3OvershellView / rb3OvershellDiff
  * (published by main_web.cpp PublishCurrentScreen).
  *
- * Usage: node scripts/web/keyboard-to-gameplay.mjs [--port 8421] [--diff hard]
+ * Usage: node scripts/web/keyboard-to-gameplay.mjs [--port 8421] [--diff hard] [--part-downs 1]
  */
 import { chromium } from 'playwright';
 import { mkdirSync } from 'fs';
@@ -31,6 +31,9 @@ const PORT = parseInt(arg('--port', '8421'), 10) || 8421;
 const QUERY = arg('--query', '');   // e.g. 'env=RB3_LOADER_READAHEAD%3D0' — raw query string appended to /
 const DIFF = arg('--diff', 'hard');
 const SONG_DOWNS = parseInt(arg('--song-downs', '3'), 10);
+// --part-downs N: ArrowDown N times on choose_part before Enter (0 = guitar,
+// the default focus; 1 = bass on a guitar controller).
+const PART_DOWNS = parseInt(arg('--part-downs', '0'), 10) || 0;
 const OUT = resolve(__dirname, 'results/kbd2game');
 mkdirSync(OUT, { recursive: true });
 
@@ -169,8 +172,10 @@ try {
   const cp = await waitView(page, s => s.view.startsWith('choose_part') || s.view === 'choose_diff', 30000, 'enter choose_part');
   if (!cp) { console.log('FAIL: overshell never entered choose_part'); await mark(page, 'stuck-prepart'); throw 0; }
   if (cp.view.startsWith('choose_part')) {
+    for (let i = 0; i < PART_DOWNS; i++) await press(page, 'ArrowDown', 220, 450);
     await press(page, 'Enter', 220, 450);
     await mark(page, 'after_part_confirm');
+    console.log(`  part confirmed after ${PART_DOWNS} ArrowDown(s): track='${await page.evaluate(() => window.rb3OvershellTrack || '?').catch(() => '?')}'`);
   }
 
   // choose difficulty: wait for choose_diff, scroll to chosen diff, Confirm.

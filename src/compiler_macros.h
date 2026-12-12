@@ -43,7 +43,15 @@
 // resolves the cross-TU callers. Defined here rather than in a header each .cpp
 // includes because an extra #include line would shift __LINE__ and with it the
 // DECOMP_FORCEACTIVE/FORCEFUNC symbol names on the MWCC build.
-#if defined(HX_NATIVE) && defined(__APPLE__)
+// The web build (Emscripten) needs it too: wasm-ld links with
+// ERROR_ON_UNDEFINED_SYMBOLS=0, so a discarded inline copy does not fail the
+// link, it becomes a JS missing-function stub that returns 0. That is how
+// UIListState::Provider() read null on web (it was the only one discarded), so
+// UIList::SetProvider always took the new-provider branch and reset the
+// selection to 0: the overshell part list (GUITAR/BASS/KEYS) snapped back to
+// GUITAR after every scroll, because the choose_part state re-sets the same
+// provider on SCROLL_MSG.
+#if defined(HX_NATIVE) && (defined(__APPLE__) || defined(__EMSCRIPTEN__))
 #define RB3_CROSS_TU_INLINE
 #else
 #define RB3_CROSS_TU_INLINE inline

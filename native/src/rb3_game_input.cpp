@@ -18,9 +18,13 @@
 //
 // part/difficulty selection is done with REAL pad presses, NOT by mutating
 // engine state (the former track:/difficulty: skip hack is gone):
-//   part:guitar   → on the part_difficulty_screen choose_part overshell view,
-//                   press Confirm to commit the (default-focus) guitar part.
-//                   Only `guitar` is supported; other syms log + skip.
+//   part:<guitar|bass|keys|...>
+//                 → on the part_difficulty_screen choose_part overshell view,
+//                   press DDown ONE at a time until choose_part.lst selects the
+//                   part's entry, then Confirm (StepPartVerb); logs the user's
+//                   track. The entries are what the controller can play (a
+//                   guitar: guitar, bass, keys when the song has them); a part
+//                   the list does not offer fails loudly. Unknown syms log + skip.
 //   diff:<easy|medium|hard|expert|0-3>
 //                 → on the choose_diff view, press DDown/DUp ONE at a time,
 //                   reading choose_diff.lst's real selection and waiting out
@@ -301,6 +305,29 @@ extern "C" bool RB3JoypadPadQueueBusy();
 // Parse a difficulty token: easy/medium/hard/expert OR the numeric 0-3. We do
 // NOT call the game's SymToDifficulty for the numeric form — it asserts on a
 // bad sym. Returns true (and writes *out) on a recognized token.
+// === Part parsing ==========================================================
+// The `part:<sym>` verb picks an entry of the choose_part overshell list
+// (OvershellPartSelectProvider::Reload; the symbols are the entries'
+// DataSymbols, handled by slot_states.dta kState_ChoosePart SELECT_MSG). Which
+// entries exist depends on the controller (the web keyboard and the headless
+// synth user are a guitar: guitar, bass, and keys when the song has them).
+const char *const kPartSymsHelp =
+    "guitar, bass, keys, real_guitar, real_bass, real_keys, vocals, harmony, drums, pro_drums";
+
+const char *PartEntryForSym(const std::string &sym) {
+    if (sym == "guitar") return "overshell_guitar";
+    if (sym == "bass") return "overshell_bass";
+    if (sym == "keys") return "overshell_keys";
+    if (sym == "real_guitar") return "overshell_real_guitar";
+    if (sym == "real_bass") return "overshell_real_bass";
+    if (sym == "real_keys") return "overshell_real_keys";
+    if (sym == "vocals" || sym == "vocal_solo") return "overshell_vocal_solo";
+    if (sym == "harmony" || sym == "vocal_harmony") return "overshell_vocal_harmony";
+    if (sym == "drums") return "overshell_drums";
+    if (sym == "pro_drums" || sym == "drums_pro") return "overshell_drums_pro";
+    return nullptr;
+}
+
 bool ParseDifficulty(const std::string &tok, Difficulty &out) {
     if (tok == "easy")   { out = kDifficultyEasy;   return true; }
     if (tok == "medium") { out = kDifficultyMedium; return true; }
@@ -355,6 +382,7 @@ struct Verb {
     ScriptedSelect sel{0, ""};
     ScriptedMsg    msg;
     Difficulty     diff = kDifficultyExpert;  // payload for kVerbDiff (list index)
+    std::string    part;                      // payload for kVerbPart: choose_part.lst entry
     ScriptedOvershell overshell;              // payload for kVerbOvershell
 };
 
@@ -430,19 +458,21 @@ void ParseScript() {
             MILO_LOG("RB3 input: scheduled @%d (min) -> select '%s'\n", frame, ss.button.c_str());
             continue;
         }
-        // "part:<sym>" directive — confirm a part on the REAL part_difficulty
-        // choose_part overshell view with an actual Confirm pad press (guitar is
-        // the default focus). Multi-frame: driven by StepPadVerb once the
-        // choose_part view is up. Only `guitar` is supported today; any other sym
-        // is logged + skipped (all shipping scripts use guitar).
+        // "part:<sym>" directive — pick a part on the REAL part_difficulty
+        // choose_part overshell view with actual pad presses (DDown until the
+        // entry is selected, then Confirm; see StepPartVerb). Multi-frame:
+        // driven by StepPadVerb once the choose_part view is up. <sym> is one of
+        // PartEntryForSym's names; an unknown one is logged + skipped.
         if (action.rfind("part:", 0) == 0) {
             std::string sym = action.substr(5);
-            if (sym != "guitar") {
-                MILO_LOG("RB3 input: unsupported part '%s' (only 'guitar') — skipping\n",
-                         sym.c_str());
+            const char *entry = PartEntryForSym(sym);
+            if (!entry) {
+                MILO_LOG("RB3 input: unsupported part '%s' (%s) — skipping\n",
+                         sym.c_str(), kPartSymsHelp);
                 continue;
             }
             Verb v; v.kind = kVerbPart; v.minFrame = frame; v.origIndex = (int)gVerbs.size();
+            v.part = entry;
             gVerbs.push_back(v);
             MILO_LOG("RB3 input: scheduled @%d (min) -> part '%s'\n", frame, sym.c_str());
             continue;
@@ -746,6 +776,7 @@ struct PadVerbState {
     int retries = 0;     // confirm_action dismissals used (bounded to 4)
     float startUI = -1.0f;  // diff: UI-seconds clock when the closed loop began
     float nextUI  = 0.0f;   // diff: earliest UI-seconds time for the next press
+    int presses   = 0;      // part: DDowns sent (bounded by the list's length)
 };
 PadVerbState gPadVerb;
 
@@ -787,6 +818,41 @@ int ChooseDiffIndex(Symbol s) {
     return -1;
 }
 
+// The choose_part view's list (overshell slot dir `choose_part.lst`), or null.
+UIList *ChoosePartList() {
+    OvershellSlot *slot = LocalOvershellSlot();
+    ObjectDir *dir = slot ? slot->DataDir() : nullptr;
+    return dir ? dir->Find<UIList>("choose_part.lst", false) : nullptr;
+}
+
+// Pick a part by keyboard, as a player does: DDown through choose_part.lst until
+// the entry is selected, then Confirm. Closed-loop and paced like StepDiffVerb
+// (a scroll or a Confirm sent while the list still animates is dropped). The
+// list holds what the controller can play (OvershellPartSelectProvider::Reload:
+// a guitar offers guitar, bass and, when the song allows it, keys), so a part
+// the list never shows fails loudly once the walk has seen every entry.
+// Returns true when the Confirm has been enqueued.
+bool StepPartVerb(const Verb &v, int frame) {
+    UIList *list = ChoosePartList();
+    if (!list)
+        return false;
+    static Message isScrollingMsg("is_scrolling");
+    if (list->Handle(isScrollingMsg, false).Int() != 0)
+        return false;
+    Symbol cur = list->SelectedSym(false);
+    Symbol want(v.part.c_str());
+    if (cur == want) {
+        RB3JoypadEnqueuePad(kPadBitConfirm);
+        MILO_LOG("RB3 input: part -> '%s' selected, Confirm (frame %d)\n", want.Str(), frame);
+        return true;
+    }
+    RB3JoypadEnqueuePad(kPadBitDDown);
+    gPadVerb.presses++;
+    MILO_LOG("RB3 input: part -> at '%s', want '%s', press DDown (frame %d)\n",
+             cur.Str() ? cur.Str() : "?", want.Str(), frame);
+    return false;
+}
+
 // Enqueue a pad verb's primary presses (called once, entering kPadPhaseAct).
 // part:guitar Confirms the default focus. diff:<d> is CLOSED-LOOP (see
 // StepDiffVerb): it never enqueues a blind press sequence here.
@@ -798,8 +864,7 @@ int ChooseDiffIndex(Symbol s) {
 // press per 7 polls), so only the FIRST DDown landed: diff:expert played Medium
 // (measured 2026-11-22: endgame read MEDIUM, {rb3_overshell} diff:medium).
 void PadVerbEnqueuePrimary(const Verb &v) {
-    if (v.kind == kVerbPart)  // guitar default focus: a single Confirm commits it
-        RB3JoypadEnqueuePad(kPadBitConfirm);
+    (void)v;  // part: and diff: are both closed-loop now (StepPartVerb/StepDiffVerb)
 }
 
 // One closed-loop step of diff:<d>, called only when the pad queue is idle.
@@ -1127,6 +1192,25 @@ bool StepPadVerb(const Verb &v, int frame) {
                 gPadVerb.phase = kPadPhaseDrain;
             return false;
         }
+        if (v.kind == kVerbPart) {
+            float now = TheTaskMgr.UISeconds();
+            if (gPadVerb.startUI < 0.0f)
+                gPadVerb.startUI = now;
+            if (now < gPadVerb.nextUI)
+                return false;
+            gPadVerb.nextUI = now + 0.15f;
+            UIList *list = ChoosePartList();
+            int n = list ? list->NumProviderData() : 0;
+            if (now - gPadVerb.startUI > 15.0f || (n > 0 && gPadVerb.presses > 2 * n)) {
+                MILO_LOG("RB3 input: part FAILED: '%s' never selected on choose_part "
+                         "(%d entries, %d presses, frame %d) -- part NOT set\n",
+                         v.part.c_str(), n, gPadVerb.presses, frame);
+                return true;
+            }
+            if (StepPartVerb(v, frame))
+                gPadVerb.phase = kPadPhaseDrain;
+            return false;
+        }
         PadVerbEnqueuePrimary(v);
         MILO_LOG("RB3 input: %s -> enqueued primary pad presses (frame %d)\n",
                  VerbName(v), frame);
@@ -1144,6 +1228,25 @@ bool StepPadVerb(const Verb &v, int frame) {
             MILO_LOG("RB3 input: %s -> confirm_action dialog, Confirm (retry %d)\n",
                      VerbName(v), gPadVerb.retries);
             return false;  // stay in Drain; re-check after this Confirm drains
+        }
+        if (v.kind == kVerbPart) {
+            // A Confirm dropped by a still-scrolling list leaves the view on
+            // choose_part: go round the closed loop again (bounded).
+            const char *vs = view.Str();
+            if (vs && strncmp(vs, "choose_part", 11) == 0 && gPadVerb.retries < 4) {
+                gPadVerb.retries++;
+                gPadVerb.phase = kPadPhaseAct;
+                MILO_LOG("RB3 input: part -> still on %s after Confirm, retry %d\n", vs,
+                         gPadVerb.retries);
+                return false;
+            }
+            OvershellSlot *slot = LocalOvershellSlot();
+            BandUser *bu = slot ? slot->GetUser() : nullptr;
+            Symbol track = bu ? bu->GetTrackSym() : Symbol();
+            MILO_LOG("RB3 input: part '%s' done: user track is '%s' (view='%s' frame %d)\n",
+                     v.part.c_str(), track.Str() ? track.Str() : "?",
+                     vs ? vs : "(none)", frame);
+            return true;
         }
         if (v.kind == kVerbDiff) {
             // A Confirm dropped by a still-scrolling list leaves the view on
@@ -1184,15 +1287,16 @@ bool ExecVerb(const std::string &verb, UIScreen *cur, std::string *err) {
     // part:<sym> — confirm a part on the choose_part overshell view via a REAL
     // Confirm pad press. Multi-frame, so it is SCHEDULED onto the verb queue
     // (minFrame 0 = fire as soon as the choose_part view is up) and driven by the
-    // per-frame StepPadVerb state machine, not executed synchronously here. Only
-    // `guitar` is supported today.
+    // per-frame StepPadVerb state machine, not executed synchronously here.
     if (verb.rfind("part:", 0) == 0) {
         std::string sym = verb.substr(5);
-        if (sym != "guitar") {
-            if (err) *err = "unsupported part '" + sym + "' (only 'guitar')";
+        const char *entry = PartEntryForSym(sym);
+        if (!entry) {
+            if (err) *err = "unsupported part '" + sym + "' (" + kPartSymsHelp + ")";
             return false;
         }
         Verb pv; pv.kind = kVerbPart; pv.minFrame = 0; pv.origIndex = (int)gVerbs.size();
+        pv.part = entry;
         gVerbs.push_back(pv);
         return true;
     }
