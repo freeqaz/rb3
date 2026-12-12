@@ -16,18 +16,46 @@
             font-family: 'Segoe UI', system-ui, sans-serif;
             color: #ccc;
         }
+        /* Player page: the canvas is the largest 16:9 box that fits the
+           window (letterboxed on black), as dc3's page does. The developer
+           harness (?dev, or ?debug=true without ?dev=0) keeps the old 80vh
+           box with the status line, key hints and log panel under it. */
+        body { overflow: hidden; background: #000; }
         #canvas-container {
             position: relative;
+            --safe-w: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+            --safe-h: calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+            width: min(var(--safe-w), calc(var(--safe-h) * 16 / 9));
+            height: min(var(--safe-h), calc(var(--safe-w) * 9 / 16));
+        }
+        @supports (height: 100dvh) {
+            #canvas-container {
+                --safe-h: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+            }
+        }
+        #rb3-canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            outline: none;
+        }
+        #canvas-container:fullscreen { background: #000; }
+        #canvas-container:fullscreen #rb3-canvas { object-fit: contain; }
+        .dev-only, #status { display: none; }
+        /* A boot failure (no WebGPU, no build) must stay readable on the
+           player page: the status line shows itself when it is an error.
+           (#status is hidden by id, not by class: the page rewrites its
+           className as boot progresses.) */
+        #status.error { display: block; position: fixed; left: 16px; right: 16px; bottom: 16px; }
+        html.dev body { background: #0a0a0a; overflow: auto; }
+        html.dev #canvas-container {
             height: 80vh;
             width: min(100vw, calc(80vh * 16 / 9));
             max-width: 100vw;
         }
-        #rb3-canvas {
-            outline: 1px solid #333;
-            width: 100%;
-            height: 100%;
-            display: block;
-        }
+        html.dev #rb3-canvas { outline: 1px solid #333; }
+        html.dev .dev-only, html.dev #status { display: block; }
+        html.dev #status.error { position: static; }
 
         /* ── Loading overlay ──────────────────────────────────────────────── */
         #loading-overlay {
@@ -139,6 +167,17 @@
         #console .err { color: #c66; }
     </style>
     <script>
+        // ?dev (or ?debug=true without ?dev=0) shows the developer harness:
+        // the 80vh canvas with the status line, key hints and log panel.
+        // The player page is the canvas alone, filling the window at 16:9.
+        (function() {
+            var q = new URLSearchParams(location.search);
+            var on = function(v) { return v !== null && v !== '0' && v !== 'false' && v !== 'off'; };
+            window.rb3DevPage = on(q.get('dev')) || (on(q.get('debug')) && q.get('dev') === null);
+            if (window.rb3DevPage) document.documentElement.classList.add('dev');
+        })();
+    </script>
+    <script>
         // Path-prefix shim (2026-07-12): lets this exact build be served
         // unmodified either at the server root (localhost:8421, the app
         // server's native home) OR behind a reverse proxy mounted at a
@@ -224,15 +263,16 @@
         </div>
     </div>
     <div id="status">Initializing...</div>
-    <div id="controls">
+    <div id="controls" class="dev-only">
         <span>Enter</span> Confirm &nbsp;
         <span>Space</span> Start &nbsp;
         <span>Esc</span> Cancel &nbsp;
         <span>Tab</span> Option &nbsp;
-        <span>↑↓←→</span> / <span>WASD</span> Navigate &nbsp;
+        <span>↑↓←→</span> Navigate / strum &nbsp;
+        <span>1-5</span> / <span>ASDFG</span> Frets &nbsp;
         <span>Q</span>/<span>E</span> PageUp/Dn
     </div>
-    <div id="console"></div>
+    <div id="console" class="dev-only"></div>
 
     <!-- Xbox 360 guitar (XUSB) support via WebUSB — for macOS/desktop Chrome,
          where the OS has no XInput driver so navigator.getGamepads() stays null
@@ -293,6 +333,9 @@
             logDiv.scrollTop = logDiv.scrollHeight;
         }
         function log(text, isErr) {
+            // The log panel is developer chrome (hidden on the player page):
+            // do not pay for its DOM writes there.
+            if (!window.rb3DevPage) return;
             _logPending.push({ text: text, isErr: isErr });
             // Hard-cap the in-flight queue too, so a single frame that emits
             // thousands of lines doesn't build a giant fragment.
@@ -505,16 +548,36 @@
             }
         }
 
-        // Canvas resize — match canvas resolution to display size so the WebGPU
-        // surface stays in sync with the visible CSS dimensions.
+        // Canvas resize. The backing store follows the canvas's DISPLAYED size
+        // in device pixels (the CSS box times devicePixelRatio, or the exact
+        // device-pixel-content-box where the browser reports it), fitted to
+        // 16:9 and capped in rows so a 4K/5K HiDPI screen does not multiply the
+        // frame cost: 1080 rows by default, ?maxrows=<rows> overrides (0 = no
+        // cap), never under 360 rows. The browser scales the capped buffer up
+        // into the box. The page writes canvas.width/height and tells the
+        // engine (rb3_resize_canvas -> ResizeSurface); the CSS box is fixed by
+        // #rb3-canvas { width/height: 100% }, so a new buffer size does not move
+        // the box and cannot loop the observer. window.rb3CanvasInfo records
+        // the last decision for tests.
         (function() {
             var canvas = document.getElementById('rb3-canvas');
+            var q = new URLSearchParams(location.search);
+            var mr = parseInt(q.get('maxrows'), 10);
+            var maxRows = (isFinite(mr) && mr >= 0) ? mr : 1080;
+            var MIN_ROWS = 360;
             var pending = false;
-            function resizeCanvas() {
-                var rect = canvas.getBoundingClientRect();
-                var w = Math.round(rect.width);
-                var h = Math.round(rect.height);
-                if (w <= 0 || h <= 0) return;
+            var lastDevice = null;  // [w, h] of the box in device pixels
+            function apply(dw, dh) {
+                if (!(dw > 0) || !(dh > 0)) return;  // collapsed: keep the frame
+                lastDevice = [dw, dh];
+                // Fit 16:9 inside the box, then cap rows.
+                var rows = Math.min(dh, dw * 9 / 16);
+                if (maxRows > 0) rows = Math.min(rows, maxRows);
+                rows = Math.max(MIN_ROWS, Math.round(rows));
+                var h = rows, w = Math.round(rows * 16 / 9);
+                window.rb3CanvasInfo = { box: [Math.round(dw), Math.round(dh)],
+                                         buffer: [w, h], dpr: window.devicePixelRatio || 1,
+                                         maxRows: maxRows };
                 if (canvas.width === w && canvas.height === h) return;
                 canvas.width = w;
                 canvas.height = h;
@@ -522,18 +585,52 @@
                     Module._rb3_resize_canvas(w, h);
                 }
             }
-            if (typeof ResizeObserver !== 'undefined') {
-                new ResizeObserver(function() {
-                    if (!pending) {
-                        pending = true;
-                        requestAnimationFrame(function() {
-                            pending = false;
-                            resizeCanvas();
-                        });
-                    }
-                }).observe(canvas);
+            function fromRect() {
+                var r = canvas.getBoundingClientRect();
+                var dpr = window.devicePixelRatio || 1;
+                apply(r.width * dpr, r.height * dpr);
             }
-            window.addEventListener('resize', resizeCanvas);
+            window.rb3ResizeCanvas = fromRect;
+            fromRect();
+            if (typeof ResizeObserver === 'undefined') {
+                window.addEventListener('resize', fromRect);
+                return;
+            }
+            var latest = null;
+            var ro = new ResizeObserver(function(entries) {
+                latest = entries[entries.length - 1];
+                if (pending) return;
+                pending = true;
+                requestAnimationFrame(function() {
+                    pending = false;
+                    var e = latest;
+                    var dp = e && e.devicePixelContentBoxSize && e.devicePixelContentBoxSize[0];
+                    var cb = e && e.contentBoxSize && (e.contentBoxSize[0] || e.contentBoxSize);
+                    var dpr = window.devicePixelRatio || 1;
+                    if (!cb || cb.inlineSize === undefined) { fromRect(); return; }
+                    var cw = cb.inlineSize * dpr, ch = cb.blockSize * dpr;
+                    // device-pixel-content-box is the CSS box times dpr snapped
+                    // to whole pixels; take it when it agrees within that
+                    // snapping. (Chromium's device emulation reports it in CSS
+                    // pixels while dpr is the emulated one.)
+                    if (dp && Math.abs(dp.inlineSize - cw) <= 2 && Math.abs(dp.blockSize - ch) <= 2)
+                        apply(dp.inlineSize, dp.blockSize);
+                    else
+                        apply(cw, ch);
+                });
+            });
+            try {
+                ro.observe(canvas, { box: 'device-pixel-content-box' });
+            } catch (err) {
+                ro.observe(canvas);  // Safari: no device-pixel-content-box
+            }
+            // A devicePixelRatio change (browser zoom, a move to another
+            // monitor) without a CSS change: not every observer fires for it.
+            window.addEventListener('resize', function() {
+                var r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+                if (!lastDevice || Math.abs(lastDevice[0] - r.width * dpr) > 2 ||
+                    Math.abs(lastDevice[1] - r.height * dpr) > 2) fromRect();
+            });
         })();
     </script>
 </body>

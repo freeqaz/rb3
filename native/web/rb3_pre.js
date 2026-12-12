@@ -33,18 +33,123 @@
 
 (function() {
     var origModule = (typeof Module === 'undefined') ? {} : Module;
-    var stubWarned = {};
     var stubCount = 0;
 
+    // Undefined-symbol stubs are LOUD (2026-12-12, rb3-web-undef). Each stub
+    // used to warn once and return 0, so a call into a function the web link
+    // never defined (UIListState::Provider(), Profile::GetPadNum(), ...) just
+    // made the game take a different branch with nothing but one console.warn
+    // to show for it. Now every call is counted in window.__rb3StubHits
+    // ({name: {count, callers}}), the first call of each symbol logs a
+    // console.error with the symbol and its wasm caller, and
+    // window.rb3StubReport() prints the table.
+    //
+    // Mode (?stubs=warn|abort): `abort` stops the program on the first call to
+    // a symbol that is not in RB3_STUB_BENIGN (below), through Emscripten's
+    // abort() so C++ catch(...) cannot swallow it. Default: abort in the debug
+    // variant (?debug=true), warn in release.
+    var stubParams = null;
+    try { stubParams = new URLSearchParams(window.location.search); } catch (e) {}
+    var stubMode = (stubParams && stubParams.get('stubs')) ||
+        ((stubParams && stubParams.get('debug') === 'true') ? 'abort' : 'warn');
+    // Symbols whose 0 return is the right answer on the web (measured at runtime
+    // to main hub + a song, and read at their call sites; see
+    // ~/tmp/claude-1000/rb3-web-undef/UNDEF.md). Anything else is a bug until
+    // shown otherwise, and aborts in abort mode.
+    var RB3_STUB_BENIGN = {
+        '_Z14ThreadCallPollv': 1, // no ThreadCall() is ever issued on web (ThreadCall itself is NOT benign)
+        '_Z17ThreadCallPreInitv': 1,
+        '_Z14ThreadCallInitv': 1,
+        '_Z16HolmesClientPollv': 1, // Holmes = Wii dev-host link
+        '_Z17HolmesClientPrintPKc': 1,
+        '_Z16HolmesClientInitv': 1,
+        '_Z18HolmesClientReInitv': 1,
+        '_Z22SetGPHangDetectEnabledbPKc': 1, // Wii GP watchdog
+        '_Z13RndGxDrawDonev': 1, // Wii GX fence
+        '_ZN6WiiRnd20SetTriFrameRenderingEb': 1, // Wii renderer mode
+        '_ZN15VirtualKeyboard17IsKeyboardShowingEv': 1, // no Wii software keyboard: false is right
+        '_ZNK11PlatformMgr18HasOnlinePrivilegeEi': 1, // offline: false is right
+        '_ZN17NetMessageFactory18RegisterNetMessageE6StringPFP10NetMessagevE': 1, // no network
+        '_ZN10NetSession14UpdateUserDataEP4Userj': 1, // no network
+        '_ZN11PlatformMgr14SetScreenSaverEb': 1,
+        '_ZN11PlatformMgr19SetNotifyUILocationE14NotifyLocation': 1,
+        '_ZN11PlatformMgr18SetHomeMenuEnabledEb': 1, // Wii HOME menu
+        '_ZN15DiscErrorMgrWii16RegisterCallbackEPNS_8CallbackE': 1, // Wii disc errors
+        '_ZN15DiscErrorMgrWii18UnregisterCallbackEPNS_8CallbackE': 1,
+        '_ZN11PlatformMgr15SetUserSignedInEi': 1,
+        '_ZN11PlatformMgr13ClearNetErrorEv': 1,
+        'BinkSetMemory': 1, // no Bink on web
+        '_ZN5Movie4Impl12PlatformInitEv': 1,
+        '_ZN11PlatformMgr25RegisterSignInserCallbackEPFbP4UsermE': 1,
+        '_ZN10MemcardMgr4InitEv': 1, // saves go through rb3_save_web.cpp
+        '_ZN12WiiFriendMgr17UseConsoleFriendsEb': 1, // no network
+    };
+    // Seen in the same run and NOT benign (open bugs, UNDEF.md): logged as an
+    // error, but they do not abort, so abort mode stops only on a NEW call.
+    var RB3_STUB_KNOWN = {
+        'FileEnumerate': 1, // MakeFileList/FileRecursePattern return nothing on web
+        '_ZN14DataResultListC1Ev': 1, // object left unconstructed; inline NumDataResults() reads it
+        '_ZN14DataResultList5ClearEv': 1,
+        '_ZN11PlatformMgr24IsEthernetCableConnectedEv': 1, // main hub sees no cable
+        '_ZNK10NetSession12GetLocalHostEv': 1, // returns null
+        '_ZNK9GpuDevice16RenderScaleRangeERfS0_': 1, // engine: missing from the web GpuDevice
+        '_Z17GetSystemLanguage6Symbol': 1, // Symbol return value never written
+        '_ZN5WiiFX5SetFXEii': 1, // guitar FX not implemented on web
+        '_ZN5WiiFX8IsReverbEi': 1,
+        '_ZN15SaveLoadManager4InitEv': 1, // SaveLoadManager.cpp not compiled
+        '_ZN10NetSession12SendMsgToAllER10NetMessage10PacketType': 1, // LockStepMgr::StartLock talks to nobody
+    };
+    var stubHits = {};
+    try { window.__rb3StubHits = stubHits; } catch (e) {}
+
+    function stubCaller() {
+        var st = '';
+        try { st = String(new Error().stack || ''); } catch (e) {}
+        var frames = [];
+        var lines = st.split('\n');
+        for (var i = 0; i < lines.length && frames.length < 3; i++) {
+            var l = lines[i];
+            if (l.indexOf('wasm') === -1) continue;
+            frames.push(l.trim().replace(/^at /, '').replace(/^[\w.-]*\.wasm\./, '')
+                .replace(/ \([^()]*wasm-function[^()]*\)$/, ''));
+        }
+        return frames.join(' <- ');
+    }
+
     function makeStub(name) {
+        var sym = name.replace(/^env\./, '');
         return function() {
-            if (!stubWarned[name]) {
-                console.warn('[rb3-stub] ' + name);
-                stubWarned[name] = true;
+            var h = stubHits[sym];
+            if (!h) {
+                h = stubHits[sym] = { count: 0, callers: {}, benign: !!RB3_STUB_BENIGN[sym] };
+            }
+            h.count++;
+            // Callers: first call of each symbol, then a sample (powers of two).
+            if (h.count === 1 || (h.count & (h.count - 1)) === 0) {
+                var c = stubCaller();
+                h.callers[c] = (h.callers[c] || 0) + 1;
+                if (h.count === 1) {
+                    var msg = '[rb3-stub] undefined function called: ' + sym +
+                        (h.benign ? ' (benign)' : (RB3_STUB_KNOWN[sym] ? ' (known bug)' : ' (NEW)')) + ' from ' + c;
+                    if (h.benign) console.warn(msg); else console.error(msg);
+                    if (stubMode === 'abort' && !h.benign && !RB3_STUB_KNOWN[sym] && typeof abort === 'function') {
+                        abort('rb3 undefined function called: ' + sym + ' from ' + c);
+                    }
+                }
             }
             return 0;
         };
     }
+
+    try {
+        window.rb3StubReport = function() {
+            var rows = Object.keys(stubHits).map(function(k) {
+                return { symbol: k, count: stubHits[k].count, benign: stubHits[k].benign,
+                         callers: Object.keys(stubHits[k].callers).join(' | ') };
+            }).sort(function(a, b) { return b.count - a.count; });
+            return rows;
+        };
+    } catch (e) {}
 
     var origInstantiate = origModule.instantiateWasm;
     origModule.instantiateWasm = function(imports, successCallback) {
@@ -67,7 +172,7 @@
                 }
             }
         }
-        console.log('[rb3-pre] replaced ' + stubCount + ' missing-function abort stubs');
+        console.log('[rb3-pre] replaced ' + stubCount + ' missing-function abort stubs (stubs=' + stubMode + ')');
 
         if (origInstantiate) {
             return origInstantiate.call(this, imports, successCallback);

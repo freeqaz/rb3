@@ -41,10 +41,11 @@ REPO = k.REPO
 NAV_TO_SELECT = ("@10:start,@30:confirm,"
                  "@140:select:pn_quickplay.btn,@220:select:qp_quickplay.btn")
 GAMEPLAY_SONGMS = 2000.0
-# The native part: input verb only supports 'guitar' today (rb3_game_input.cpp
-# rejects everything else). For eyes on other band members in gameplay, use
-# scripts/native/band-closeup-capture.py --member <vocals|drums|...> instead.
-PARTS = ["guitar"]
+# The part: input verb walks choose_part.lst to the named entry (rb3_game_input.cpp
+# StepPartVerb). The synthetic user holds a guitar, so the list offers guitar,
+# bass, and keys when the song has a keys part. For eyes on other band members
+# in gameplay, use scripts/native/band-closeup-capture.py --member <vocals|drums|...>.
+PARTS = ["guitar", "bass", "keys"]
 
 
 def log(m): print(f"[boot2song] {m}", flush=True)

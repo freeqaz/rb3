@@ -11,7 +11,7 @@
 #include "utl/Loader.h"
 #include "utl/TimeConversion.h"
 
-extern "C" VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *self, float ms);
+HX_WII_ONLY(extern "C" VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *self, float ms);) HX_NATIVE_ONLY(static VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *self, float ms) { return const_cast<VocalNote *>(self->NoteAt(ms)); }) // native: clang mangles differently, call the real member
 
 VocalGuidePitch::VocalGuidePitch()
     : mGuideTrack(-1), unk8(0), mGuidePitch(0), mInstrument(0), mTuningOffset(0),

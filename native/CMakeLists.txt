@@ -1190,6 +1190,18 @@ set(RB3_WEB_SHIMS
     # resolve to address 0 in wasm-ld (null writes/reads — see the file
     # header for the App::App gInitComplete ASan null-deref this fixes).
     ${CMAKE_SOURCE_DIR}/src/web_data_stubs.cpp
+    # Real bodies for functions whose native definition is a non-no-op entry in
+    # the x86 .s stub files (EndianSwapEq<int>); see the file header.
+    ${CMAKE_SOURCE_DIR}/src/rb3_web_link_defs.cpp
+    # RB3LoadDet* taps (DataFile/DirLoader/Loader/Rand/GamePanel/session trace
+    # call them). Without this TU they were JS import stubs on web. The probe is
+    # getenv-gated (RB3_LOADDET_PROBE) and inert by default, as on desktop.
+    ${CMAKE_SOURCE_DIR}/src/rb3_loaddet_probe.cpp
+    # ProfilePicture_Wii.cpp is SDK-free (the ctor + state asserts) but the
+    # _Wii.cpp platform regex drops it, so `new ProfilePicture(pad, obj)` in
+    # BandProfile ran a JS stub instead of the ctor and left mState/mPadNum/
+    # mCallback uninitialised.
+    ${REPO_ROOT}/src/system/os/ProfilePicture_Wii.cpp
 )
 
 # Web-only fork-source filter: a handful of matched-fork TUs hit

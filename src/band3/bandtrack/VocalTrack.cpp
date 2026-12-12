@@ -2261,7 +2261,7 @@ bool VocalTrack::IdenticalLyric(const VocalNote &n1, const VocalNote &n2) const 
 
 // VocalNote::PlayableBy(int) const is declared in beatmatch/VocalNote.h in the
 // real source; forward-declared here to avoid editing an out-of-scope header.
-extern "C" bool PlayableBy__9VocalNoteCFi(const VocalNote *, int);
+HX_WII_ONLY(extern "C" bool PlayableBy__9VocalNoteCFi(const VocalNote *, int);) HX_NATIVE_ONLY(static bool PlayableBy__9VocalNoteCFi(const VocalNote *n, int slot) { return n->PlayableBy(slot); }) // native: call the real member
 
 Lyric *VocalTrack::CreateLyric(
     const VocalNote *&note,
