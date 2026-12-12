@@ -60,6 +60,33 @@ class Upstream(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._answer(True)
 
+    def do_POST(self):
+        Upstream.seen.append((self.command, self.path, dict(self.headers)))
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class Other(http.server.BaseHTTPRequestHandler):
+    """A second upstream, to tell which mount a request reached."""
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        Other.seen.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "5")
+        self.end_headers()
+        self.wfile.write(b"other")
+
+    def do_POST(self):
+        Other.seen.append("POST " + self.path)
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
 
 def serve(handler):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -81,6 +108,7 @@ class MountTest(unittest.TestCase):
 
     def setUp(self):
         Upstream.seen.clear()
+        Other.seen.clear()
         rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", self.up.server_address[1])]
 
     def req(self, method, path, headers=None):
@@ -186,12 +214,60 @@ class MountTest(unittest.TestCase):
         self.assertEqual(r.status, 404)
         self.assertEqual(Upstream.seen, [])
 
+    def root_and_named(self):
+        """A root mount plus a named one on a second upstream."""
+        other = serve(Other)
+        self.addCleanup(other.shutdown)
+        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1]),
+                                ("/wii/", "127.0.0.1", other.server_address[1])]
+
+    def test_root_mount_takes_every_path_unchanged(self):
+        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1])]
+        for path in ("/", "/index.html", "/api/version", "/data/disc/a.ark?v=1"):
+            Upstream.seen.clear()
+            r, body = self.req("GET", path)
+            self.assertEqual(r.status, 200, path)
+            self.assertEqual(body, BODY, path)
+            self.assertEqual(Upstream.seen[0][1], path)
+
+    def test_longer_prefix_wins_over_the_root_mount(self):
+        self.root_and_named()
+        r, body = self.req("GET", "/wii/release/x.js?v=2")
+        self.assertEqual(body, b"other")
+        self.assertEqual(Other.seen, ["/release/x.js?v=2"])
+        self.assertEqual(Upstream.seen, [])
+        r, body = self.req("GET", "/wiiz/x")  # not under /wii/: the root mount's
+        self.assertEqual(body, BODY)
+        self.assertEqual(Upstream.seen[0][1], "/wiiz/x")
+
+    def test_bare_named_prefix_still_redirects_beside_a_root_mount(self):
+        self.root_and_named()
+        r, _ = self.req("GET", "/wii")
+        self.assertEqual(r.status, 301)
+        self.assertEqual(r.getheader("Location"), "wii/")
+        self.assertEqual(Upstream.seen, [])
+
+    def test_post_under_a_mount_is_dropped_with_204(self):
+        self.root_and_named()
+        for path in ("/wii/api/telemetry/abc", "/api/telemetry/abc", "/anything"):
+            r, body = self.req("POST", path, {"Content-Length": "0"})
+            self.assertEqual((r.status, body), (204, b""), path)
+        self.assertEqual(Upstream.seen, [])
+        self.assertEqual(Other.seen, [])
+
+    def test_post_outside_any_mount_is_still_this_servers(self):
+        r, _ = self.req("POST", "/api/nope", {"Content-Length": "0"})
+        self.assertEqual(r.status, 404)
+
     def test_parse_mount(self):
         self.assertEqual(rb3_server.parse_mount("/xenon=http://127.0.0.1:8424"),
                          ("/xenon/", "127.0.0.1", 8424))
         self.assertEqual(rb3_server.parse_mount("xenon/=http://localhost:8424/"),
                          ("/xenon/", "127.0.0.1", 8424))
-        for bad in ("/xenon", "/=http://127.0.0.1:1", "/a/b=http://127.0.0.1:1",
+        self.assertEqual(rb3_server.parse_mount("/=http://127.0.0.1:8424"),
+                         ("/", "127.0.0.1", 8424))
+        for bad in ("/xenon", "=http://127.0.0.1:1", "//=http://127.0.0.1:1",
+                    "/a/b=http://127.0.0.1:1",
                     "/api=http://127.0.0.1:1", "/x=http://192.168.8.2:80",
                     "/x=https://127.0.0.1:1", "/x=http://127.0.0.1",
                     "/x=http://127.0.0.1:1/sub"):

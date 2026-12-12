@@ -62,6 +62,10 @@ _LOCALHOST_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 # It exists so a second web build with its own server (rb3-xenon's, which needs
 # its own data routes) can sit beside this one under the single nginx location
 # that fronts this port. Entries are (prefix_with_trailing_slash, host, port).
+# The prefix may be "/" (a root mount): every request that no longer prefix
+# claims goes to that server, and this one serves nothing of its own. That is
+# how another build becomes the default page of this port while this server
+# stays the single thing nginx talks to (the longest matching prefix wins).
 MOUNTS = []
 # Request headers a mount forwards. Everything else is dropped; the client
 # address is passed as X-Real-IP (see _proxy_mount).
@@ -546,7 +550,7 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         if not MOUNTS:
             return None
         path = urllib.parse.urlparse(self.path).path
-        for mount in MOUNTS:
+        for mount in sorted(MOUNTS, key=lambda m: -len(m[0])):
             prefix = mount[0]
             if path == prefix[:-1]:
                 self.send_response(301)
@@ -656,6 +660,16 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         # other POST 404s (mirrors do_GET's /api/ short-circuit).
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        # Mounts are read-only (GET/HEAD). A POST under one is neither passed on
+        # nor handled as this server's own route: 204 and the body is dropped,
+        # the answer nginx gives /rb3/api/telemetry/ (the page's telemetry
+        # retries any non-ok answer forever).
+        if any(path.startswith(m[0]) for m in MOUNTS):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.close_connection = True
+            http.server.SimpleHTTPRequestHandler.end_headers(self)
+            return
         if path == "/api/telemetry/prune":
             self._handle_telemetry_prune()
             return
@@ -1458,11 +1472,13 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
 
 
 def parse_mount(spec):
-    """'/prefix=http://127.0.0.1:PORT' -> ('/prefix/', host, port). The target
+    """'/prefix=http://127.0.0.1:PORT' -> ('/prefix/', host, port); '/=...' is
+    the root mount ('/', host, port). The target
     must be loopback: a mount hands the client's address to a local server that
     trusts it, which only holds if nothing else can reach that server."""
     prefix, sep, target = spec.partition("=")
-    prefix = "/" + prefix.strip("/") + "/"
+    root = prefix.strip() == "/"
+    prefix = "/" if root else "/" + prefix.strip("/") + "/"
     url = urllib.parse.urlparse(target)
     if (not sep or prefix == "//" or "/" in prefix.strip("/")
             or prefix in ("/api/", "/release/", "/debug/")):
@@ -1752,8 +1768,16 @@ def main():
         help=(
             "Pass GET/HEAD requests under /PREFIX/ through to another server on "
             "this machine, with the prefix removed (repeatable; default none). "
-            "The client address goes upstream as X-Real-IP."
+            "The client address goes upstream as X-Real-IP. PREFIX may be / "
+            "(everything no longer prefix claims; this server then serves "
+            "nothing of its own)."
         ),
+    )
+    parser.add_argument(
+        "--bind",
+        default="0.0.0.0",
+        help="Address to listen on (default 0.0.0.0; 127.0.0.1 for a build "
+             "that is only reached through another server's --mount).",
     )
     parser.add_argument(
         "--telemetry-db",
@@ -1907,15 +1931,16 @@ def main():
     scope = ("REMOTE+localhost (shared secret for remote)"
              if TELEMETRY_BIND_ANY else "localhost-only")
     print(f"  Telemetry: {telemetry_db_path} ({scope})")
-    print(f"  URL:     http://0.0.0.0:{args.port} (accessible remotely)")
-    print(f"  API:     http://0.0.0.0:{args.port}/api/manifest")
+    print(f"  URL:     http://{args.bind}:{args.port}"
+          + (" (accessible remotely)" if args.bind == "0.0.0.0" else ""))
+    print(f"  API:     http://{args.bind}:{args.port}/api/manifest")
     print(f"  COOP/COEP headers enabled")
 
     if args.prewarm:
         _spawn_prewarm()
     print()
 
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", args.port), RB3Handler)
+    server = http.server.ThreadingHTTPServer((args.bind, args.port), RB3Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
