@@ -112,6 +112,7 @@
 
   // ── Floating connect button + status line ────────────────────────────────────
   var btn = null, statusEl = null;
+  var BUTTON_IDLE_MS = 5000;  // the connect button fades this long after the last pointer movement
 
   function buildUi() {
     btn = document.createElement('button');
@@ -122,10 +123,28 @@
       'padding:7px 12px', 'font:600 13px system-ui,sans-serif',
       'color:#eee', 'background:#2a2140', 'border:1px solid #5533ff',
       'border-radius:6px', 'cursor:pointer', 'opacity:0.85',
-      'box-shadow:0 2px 8px rgba(0,0,0,0.4)'
+      'box-shadow:0 2px 8px rgba(0,0,0,0.4)', 'transition:opacity 0.4s'
     ].join(';');
-    btn.onmouseenter = function () { btn.style.opacity = '1'; };
-    btn.onmouseleave = function () { btn.style.opacity = '0.85'; };
+    // The canvas fills the window, so the button sits on the game picture. It
+    // shows for a few seconds after load and after any pointer movement or
+    // touch, then fades out; a faded button takes no clicks, so a click in that
+    // corner goes to the game unless the pointer moved first (which shows it).
+    var hovering = false, fadeTimer = 0;
+    var wake = function () {
+      btn.style.opacity = hovering ? '1' : '0.85';
+      btn.style.pointerEvents = 'auto';
+      clearTimeout(fadeTimer);
+      fadeTimer = setTimeout(function () {
+        if (hovering) return;
+        btn.style.opacity = '0';
+        btn.style.pointerEvents = 'none';
+      }, BUTTON_IDLE_MS);
+    };
+    btn.onmouseenter = function () { hovering = true; wake(); };
+    btn.onmouseleave = function () { hovering = false; wake(); };
+    window.addEventListener('mousemove', wake, { passive: true });
+    window.addEventListener('touchstart', wake, { passive: true });
+    wake();
     btn.addEventListener('click', function () {
       requestGuitar();
     });
