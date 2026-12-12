@@ -623,8 +623,8 @@ float VocalPart::CalcPhraseScoreMax(const VocalPhrase *const &phrase) const {
 }
 
 extern "C" float kInvalidPitch__11VocalPlayer;
-extern "C" VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *, float);
-extern "C" float PitchAt__13VocalNoteListCFf(const VocalNoteList *, float);
+HX_WII_ONLY(extern "C" VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *, float);) HX_NATIVE_ONLY(static VocalNote *NoteAt__13VocalNoteListCFf(const VocalNoteList *l, float ms) { return const_cast<VocalNote *>(l->NoteAt(ms)); }) // native: clang mangles differently, call the real member
+HX_WII_ONLY(extern "C" float PitchAt__13VocalNoteListCFf(const VocalNoteList *, float);) HX_NATIVE_ONLY(static float PitchAt__13VocalNoteListCFf(const VocalNoteList *l, float ms) { return l->PitchAt(ms); })
 
 void VocalPart::Poll(float ms, const SongPos &) {
     while (mFreestyleSection

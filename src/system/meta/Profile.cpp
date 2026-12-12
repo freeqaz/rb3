@@ -26,7 +26,7 @@ DECOMP_FORCEFUNC(Profile, Profile, GetPadNum())
 #pragma force_active on
 RB3_CROSS_TU_INLINE const char *Profile::GetName() const { return GetLocalUser()->UserName(); }
 
-inline int Profile::GetPadNum() const { return mPadNum; }
+RB3_CROSS_TU_INLINE int Profile::GetPadNum() const { return mPadNum; }
 #pragma pop
 
 DECOMP_FORCEACTIVE(Profile, __FILE__, "user")
