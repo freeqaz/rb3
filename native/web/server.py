@@ -22,6 +22,7 @@ API endpoints:
 
 import argparse
 import gzip as gzip_mod
+import http.client
 import http.server
 import json
 import os
@@ -55,6 +56,25 @@ TELEMETRY_BIND_ANY = False
 # Localhost requests never need it. Set via --telemetry-secret / env.
 TELEMETRY_SECRET = None
 _LOCALHOST_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+
+# --mount /prefix=http://127.0.0.1:PORT (repeatable, default none): requests under
+# /prefix/ are passed through to another local server with the prefix removed.
+# It exists so a second web build with its own server (rb3-xenon's, which needs
+# its own data routes) can sit beside this one under the single nginx location
+# that fronts this port. Entries are (prefix_with_trailing_slash, host, port).
+MOUNTS = []
+# Request headers a mount forwards. Everything else is dropped; the client
+# address is passed as X-Real-IP (see _proxy_mount).
+_MOUNT_FORWARD_REQ = (
+    "Range", "If-Range", "If-None-Match", "If-Modified-Since",
+    "Accept", "Accept-Encoding", "User-Agent",
+)
+# Response headers a mount does not copy: hop-by-hop ones, and Date/Server,
+# which this server's send_response writes itself.
+_MOUNT_DROP_RESP = {
+    "connection", "keep-alive", "transfer-encoding", "date", "server",
+    "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+}
 # R3 — boot-assets bundle manifest. A newline-delimited, comment-tolerant list of
 # server-relative .milo_xbox paths the App ctor reads before the first interactive
 # screen (see docs/native/web-perf-roadmap/R3-boot-bundle-expansion.md). Served as
@@ -519,7 +539,94 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
             return "video/webm"
         return super().guess_type(path)
 
+    def _mount_for_path(self):
+        """The --mount entry this request falls under, or None. A request for
+        the bare prefix (no trailing slash) is answered here with a relative
+        redirect, so it also works behind a proxy that strips its own prefix."""
+        if not MOUNTS:
+            return None
+        path = urllib.parse.urlparse(self.path).path
+        for mount in MOUNTS:
+            prefix = mount[0]
+            if path == prefix[:-1]:
+                self.send_response(301)
+                self.send_header("Location", prefix.rsplit("/", 2)[-2] + "/")
+                self.send_header("Content-Length", "0")
+                super().end_headers()
+                return False
+            if path.startswith(prefix):
+                return mount
+        return None
+
+    def _proxy_mount(self, mount, method):
+        """Pass a GET/HEAD through to a mounted local server and stream the
+        answer back unchanged (status, headers, body), so Range, validators and
+        the mounted server's own cache and isolation headers survive.
+
+        Client address: this server binds 0.0.0.0, so a forwarded-address header
+        is believed only when the peer is loopback (the nginx in front of this
+        port). For any other peer the socket address is what goes upstream. The
+        mounted server decides who may read it (rb3-xenon's has an allowlist)."""
+        prefix, host, port = mount
+        rest = self.path[len(prefix) - 1:]
+        peer = self.client_address[0]
+        real = peer
+        if peer in _LOCALHOST_ADDRS:
+            real = (self.headers.get("X-Real-IP") or "").strip() or peer
+        headers = {"Host": "%s:%d" % (host, port), "X-Real-IP": real,
+                   "X-Forwarded-For": real, "Connection": "close"}
+        for name in _MOUNT_FORWARD_REQ:
+            value = self.headers.get(name)
+            if value:
+                headers[name] = value
+        conn = http.client.HTTPConnection(host, port, timeout=600)
+        try:
+            try:
+                conn.request(method, rest, headers=headers)
+                resp = conn.getresponse()
+            except OSError as e:
+                body = ("mount %s is not answering (%s)\n" % (prefix, e)).encode()
+                self.send_response(502)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                super().end_headers()
+                if method != "HEAD":
+                    self.wfile.write(body)
+                return
+            self.send_response(resp.status, resp.reason)
+            has_length = False
+            for name, value in resp.getheaders():
+                lname = name.lower()
+                if lname in _MOUNT_DROP_RESP:
+                    continue
+                if lname == "content-length":
+                    has_length = True
+                self.send_header(name, value)
+            if not has_length:
+                self.close_connection = True
+            # Not self.end_headers(): that would add this server's own cache and
+            # isolation headers on top of the mounted server's.
+            super().end_headers()
+            if method == "HEAD":
+                return
+            try:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+        finally:
+            conn.close()
+
     def do_GET(self):
+        mount = self._mount_for_path()
+        if mount is not None:
+            if mount:
+                self._proxy_mount(mount, "GET")
+            return
         if self.path.startswith("/api/"):
             self._handle_api()
             return
@@ -530,6 +637,11 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self):
+        mount = self._mount_for_path()
+        if mount is not None:
+            if mount:
+                self._proxy_mount(mount, "HEAD")
+            return
         if self.path.startswith("/api/"):
             self._handle_api()
             return
@@ -1345,6 +1457,24 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         super().log_message(format, *args)
 
 
+def parse_mount(spec):
+    """'/prefix=http://127.0.0.1:PORT' -> ('/prefix/', host, port). The target
+    must be loopback: a mount hands the client's address to a local server that
+    trusts it, which only holds if nothing else can reach that server."""
+    prefix, sep, target = spec.partition("=")
+    prefix = "/" + prefix.strip("/") + "/"
+    url = urllib.parse.urlparse(target)
+    if (not sep or prefix == "//" or "/" in prefix.strip("/")
+            or prefix in ("/api/", "/release/", "/debug/")):
+        raise SystemExit(f"--mount {spec!r}: want /name=http://127.0.0.1:PORT "
+                         "(one path segment, not api/release/debug)")
+    if (url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost")
+            or not url.port or url.path not in ("", "/")):
+        raise SystemExit(f"--mount {spec!r}: the target must be "
+                         "http://127.0.0.1:PORT with no path")
+    return (prefix, "127.0.0.1", url.port)
+
+
 def _find_assets_dir():
     """Auto-detect extracted assets directory."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1615,6 +1745,17 @@ def main():
         help="Disable on-demand wire compression (serve assets raw; for A/B).",
     )
     parser.add_argument(
+        "--mount",
+        action="append",
+        default=None,
+        metavar="/PREFIX=http://127.0.0.1:PORT",
+        help=(
+            "Pass GET/HEAD requests under /PREFIX/ through to another server on "
+            "this machine, with the prefix removed (repeatable; default none). "
+            "The client address goes upstream as X-Real-IP."
+        ),
+    )
+    parser.add_argument(
         "--telemetry-db",
         default=None,
         help=(
@@ -1698,6 +1839,10 @@ def main():
     # CLI; gzip (CLI) is the always-available fallback. Python `brotli` module is
     # absent on this machine, so the CLI is the only brotli path. If neither
     # brotli is found we degrade to gzip-only (mirrors build.sh's fallback).
+    MOUNTS[:] = [parse_mount(spec) for spec in (args.mount or [])]
+    for prefix, host, port in MOUNTS:
+        print(f"  Mount:   {prefix} -> http://{host}:{port}/")
+
     BROTLI_BIN = shutil.which("brotli")
     GZIP_BIN = shutil.which("gzip")
     if ENCODE_ENABLED and not (BROTLI_BIN or GZIP_BIN):
