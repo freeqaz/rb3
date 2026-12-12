@@ -204,6 +204,10 @@ try {
   // wait until the clock is really moving
   const t0 = Date.now();
   while (lastSongMs < 4000 && Date.now() - t0 < 90000) await sleep(500);
+  // 01_playing above is taken at game_screen entry, ~6.7 s before song time 0
+  // (venue intro pre-roll): the track, gems and HUD slide in at song start.
+  // This frame is the one that shows gameplay.
+  await page.locator('#rb3-canvas').screenshot({ path: resolve(OUT, '01b_playing_song.png') }).catch(() => {});
   L(`songMs=${lastSongMs} — ${NATURAL ? 'waiting for natural end' : `jumping to ${JUMP_MS}`}`);
   if (!NATURAL) {
     const r = await evalT(page, `window._rb3VerbQueue.push('msg:game:jump:${JUMP_MS}')`, 5000);

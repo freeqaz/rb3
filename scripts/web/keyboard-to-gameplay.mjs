@@ -94,7 +94,23 @@ const browser = await chromium.launch({
 const page = await browser.newPage();
 await page.setViewportSize({ width: 1280, height: 720 });
 const logs = [];
-page.on('console', (m) => logs.push(m.text()));
+// Song clock from Game::Poll's GAME_DBG line (env set below). The game_screen
+// opens ~6.7 s BEFORE song time 0 (venue intro pre-roll), and the track, gems
+// and HUD only slide in at song start (the game's own track intro, with the
+// "Player 1" tag and the song title). A "playing" frame taken a
+// fixed few seconds after game_screen lands inside that pre-roll and shows the
+// venue alone; it was misread on 2026-12-12 as "no highway on web". The
+// playing frame below therefore waits for the song clock instead.
+let lastSongMs = null;
+page.on('console', (m) => {
+  const t = m.text();
+  logs.push(t);
+  const mm = t.match(/songMs=(-?[\d.]+)/);
+  if (mm) lastSongMs = parseFloat(mm[1]);
+});
+await page.addInitScript(() => {
+  window.__rb3ExtraEnv = Object.assign(window.__rb3ExtraEnv || {}, { GAME_DBG: '1' });
+});
 
 let rc = 1;
 try {
@@ -178,7 +194,11 @@ try {
   await page.locator('#rb3-canvas').screenshot({ path: resolve(OUT, '05_game_screen.png') });
 
   // Confirm it's truly playing: frame advancing on game_screen, song clock moving.
-  await sleep(4000);
+  // Wait for song time >= 4 s (bounded) so the frame shows the track, not the
+  // pre-roll (see the console handler above).
+  const songDl = Date.now() + 60000;
+  while ((lastSongMs === null || lastSongMs < 4000) && Date.now() < songDl) await sleep(250);
+  console.log(`  song clock at the playing frame: songMs=${lastSongMs}`);
   const playing = await mark(page, 'playing');
   await page.locator('#rb3-canvas').screenshot({ path: resolve(OUT, '06_playing.png') });
 
