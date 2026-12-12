@@ -61,11 +61,18 @@ _LOCALHOST_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
 # /prefix/ are passed through to another local server with the prefix removed.
 # It exists so a second web build with its own server (rb3-xenon's, which needs
 # its own data routes) can sit beside this one under the single nginx location
-# that fronts this port. Entries are (prefix_with_trailing_slash, host, port).
+# that fronts this port. Entries are
+# (prefix_with_trailing_slash, host, port, vhost_or_None).
 # The prefix may be "/" (a root mount): every request that no longer prefix
-# claims goes to that server, and this one serves nothing of its own. That is
-# how another build becomes the default page of this port while this server
-# stays the single thing nginx talks to (the longest matching prefix wins).
+# claims goes to that server. The longest matching prefix wins.
+# A mount written HOST/prefix=... applies only to requests whose Host header is
+# HOST (nginx sends the public name; a script on this machine sends
+# 127.0.0.1:PORT). That is how another build becomes the default page of the
+# public site while http://localhost:PORT/ stays this build, which ~100 scripts
+# and docs here assume:
+#   --mount home.example/=http://127.0.0.1:8424       public root: the other build
+#   --mount home.example/wii=http://127.0.0.1:8421    public /wii/: this server,
+#                                                     reached through itself
 MOUNTS = []
 # Request headers a mount forwards. Everything else is dropped; the client
 # address is passed as X-Real-IP (see _proxy_mount).
@@ -550,7 +557,7 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         if not MOUNTS:
             return None
         path = urllib.parse.urlparse(self.path).path
-        for mount in sorted(MOUNTS, key=lambda m: -len(m[0])):
+        for mount in self._mounts_for_host():
             prefix = mount[0]
             if path == prefix[:-1]:
                 self.send_response(301)
@@ -562,6 +569,16 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
                 return mount
         return None
 
+    def _mounts_for_host(self):
+        """The mounts that apply to this request's Host, longest prefix first."""
+        if not MOUNTS:
+            return []
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host.startswith("["):
+            host = host.rsplit(":", 1)[0] if ":" in host else host
+        return sorted((m for m in MOUNTS if m[3] is None or m[3] == host),
+                      key=lambda m: -len(m[0]))
+
     def _proxy_mount(self, mount, method):
         """Pass a GET/HEAD through to a mounted local server and stream the
         answer back unchanged (status, headers, body), so Range, validators and
@@ -571,7 +588,7 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         is believed only when the peer is loopback (the nginx in front of this
         port). For any other peer the socket address is what goes upstream. The
         mounted server decides who may read it (rb3-xenon's has an allowlist)."""
-        prefix, host, port = mount
+        prefix, host, port = mount[:3]
         rest = self.path[len(prefix) - 1:]
         peer = self.client_address[0]
         real = peer
@@ -664,7 +681,7 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
         # nor handled as this server's own route: 204 and the body is dropped,
         # the answer nginx gives /rb3/api/telemetry/ (the page's telemetry
         # retries any non-ok answer forever).
-        if any(path.startswith(m[0]) for m in MOUNTS):
+        if any(path.startswith(m[0]) for m in self._mounts_for_host()):
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.close_connection = True
@@ -1472,11 +1489,22 @@ class RB3Handler(http.server.SimpleHTTPRequestHandler):
 
 
 def parse_mount(spec):
-    """'/prefix=http://127.0.0.1:PORT' -> ('/prefix/', host, port); '/=...' is
-    the root mount ('/', host, port). The target
+    """'/prefix=http://127.0.0.1:PORT' -> ('/prefix/', host, port, None);
+    '/=...' is the root mount ('/', ...); 'name.example/prefix=...' applies only
+    to requests whose Host is name.example (fourth element). The target
     must be loopback: a mount hands the client's address to a local server that
     trusts it, which only holds if nothing else can reach that server."""
     prefix, sep, target = spec.partition("=")
+    vhost = None
+    # A host part has a dot ("home.example/wii"); "xenon/" is still a prefix.
+    if (prefix and not prefix.startswith("/") and "/" in prefix
+            and "." in prefix.partition("/")[0]):
+        vhost, _, prefix = prefix.partition("/")
+        vhost = vhost.strip().lower()
+        prefix = "/" + prefix
+        if not vhost or ":" in vhost or " " in vhost:
+            raise SystemExit(f"--mount {spec!r}: the host part is a bare name, "
+                             "no port")
     root = prefix.strip() == "/"
     prefix = "/" if root else "/" + prefix.strip("/") + "/"
     url = urllib.parse.urlparse(target)
@@ -1488,7 +1516,7 @@ def parse_mount(spec):
             or not url.port or url.path not in ("", "/")):
         raise SystemExit(f"--mount {spec!r}: the target must be "
                          "http://127.0.0.1:PORT with no path")
-    return (prefix, "127.0.0.1", url.port)
+    return (prefix, "127.0.0.1", url.port, vhost)
 
 
 def _find_assets_dir():
@@ -1764,13 +1792,13 @@ def main():
         "--mount",
         action="append",
         default=None,
-        metavar="/PREFIX=http://127.0.0.1:PORT",
+        metavar="[HOST]/PREFIX=http://127.0.0.1:PORT",
         help=(
             "Pass GET/HEAD requests under /PREFIX/ through to another server on "
             "this machine, with the prefix removed (repeatable; default none). "
             "The client address goes upstream as X-Real-IP. PREFIX may be / "
-            "(everything no longer prefix claims; this server then serves "
-            "nothing of its own)."
+            "(everything no longer prefix claims). With HOST in front, the "
+            "mount applies only to requests whose Host header is HOST."
         ),
     )
     parser.add_argument(
@@ -1864,8 +1892,8 @@ def main():
     # absent on this machine, so the CLI is the only brotli path. If neither
     # brotli is found we degrade to gzip-only (mirrors build.sh's fallback).
     MOUNTS[:] = [parse_mount(spec) for spec in (args.mount or [])]
-    for prefix, host, port in MOUNTS:
-        print(f"  Mount:   {prefix} -> http://{host}:{port}/")
+    for prefix, host, port, vhost in MOUNTS:
+        print(f"  Mount:   {vhost or '*'}{prefix} -> http://{host}:{port}/")
 
     BROTLI_BIN = shutil.which("brotli")
     GZIP_BIN = shutil.which("gzip")

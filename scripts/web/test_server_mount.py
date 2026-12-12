@@ -109,7 +109,7 @@ class MountTest(unittest.TestCase):
     def setUp(self):
         Upstream.seen.clear()
         Other.seen.clear()
-        rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", self.up.server_address[1])]
+        rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", self.up.server_address[1], None)]
 
     def req(self, method, path, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
@@ -198,7 +198,7 @@ class MountTest(unittest.TestCase):
         port = dead.server_address[1]
         dead.shutdown()
         dead.server_close()
-        rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", port)]
+        rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", port, None)]
         r, body = self.req("GET", "/xenon/")
         self.assertEqual(r.status, 502)
         self.assertIn(b"not answering", body)
@@ -218,11 +218,11 @@ class MountTest(unittest.TestCase):
         """A root mount plus a named one on a second upstream."""
         other = serve(Other)
         self.addCleanup(other.shutdown)
-        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1]),
-                                ("/wii/", "127.0.0.1", other.server_address[1])]
+        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1], None),
+                                ("/wii/", "127.0.0.1", other.server_address[1], None)]
 
     def test_root_mount_takes_every_path_unchanged(self):
-        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1])]
+        rb3_server.MOUNTS[:] = [("/", "127.0.0.1", self.up.server_address[1], None)]
         for path in ("/", "/index.html", "/api/version", "/data/disc/a.ark?v=1"):
             Upstream.seen.clear()
             r, body = self.req("GET", path)
@@ -255,18 +255,74 @@ class MountTest(unittest.TestCase):
         self.assertEqual(Upstream.seen, [])
         self.assertEqual(Other.seen, [])
 
+    def public_site(self):
+        """The deployed shape: by public Host, the root is another build and
+        /wii/ is this server through itself; any Host, /xenon/ is the other."""
+        up = self.up.server_address[1]
+        rb3_server.MOUNTS[:] = [("/xenon/", "127.0.0.1", up, None),
+                                ("/", "127.0.0.1", up, "home.example"),
+                                ("/wii/", "127.0.0.1", self.port, "home.example")]
+
+    def test_host_scoped_root_mount_only_applies_to_that_host(self):
+        self.public_site()
+        r, body = self.req("GET", "/api/version", {"Host": "home.example"})
+        self.assertEqual(body, BODY)
+        self.assertEqual(Upstream.seen[0][1], "/api/version")
+        Upstream.seen.clear()
+        for host in ("127.0.0.1:%d" % self.port, "localhost:%d" % self.port,
+                     "other.example", "home.example.evil"):
+            r, body = self.req("GET", "/api/version", {"Host": host})
+            self.assertEqual(r.status, 200, host)
+            self.assertIn(b'"version"', body, host)  # this server's own answer
+        self.assertEqual(Upstream.seen, [])
+
+    def test_host_match_ignores_case_and_port(self):
+        self.public_site()
+        for host in ("HOME.Example", "home.example:443"):
+            Upstream.seen.clear()
+            self.req("GET", "/x", {"Host": host})
+            self.assertEqual([s[1] for s in Upstream.seen], ["/x"], host)
+
+    def test_public_wii_prefix_reaches_this_server_through_itself(self):
+        self.public_site()
+        r, body = self.req("GET", "/wii/api/version", {"Host": "home.example",
+                                                       "X-Real-IP": "100.64.0.9"})
+        self.assertEqual(r.status, 200)
+        self.assertIn(b'"version"', body)
+        self.assertEqual(Upstream.seen, [])  # not the root mount's server
+
+    def test_unscoped_mount_applies_on_every_host(self):
+        self.public_site()
+        for host in ("home.example", "127.0.0.1:%d" % self.port):
+            Upstream.seen.clear()
+            self.req("GET", "/xenon/a", {"Host": host})
+            self.assertEqual([s[1] for s in Upstream.seen], ["/a"], host)
+
+    def test_post_is_dropped_only_where_a_mount_applies(self):
+        self.public_site()
+        r, _ = self.req("POST", "/wii/api/telemetry/abc",
+                        {"Host": "home.example", "Content-Length": "0"})
+        self.assertEqual(r.status, 204)
+        r, _ = self.req("POST", "/api/nope", {"Content-Length": "0"})
+        self.assertEqual(r.status, 404)  # local Host: no root mount, this server's 404
+
     def test_post_outside_any_mount_is_still_this_servers(self):
         r, _ = self.req("POST", "/api/nope", {"Content-Length": "0"})
         self.assertEqual(r.status, 404)
 
     def test_parse_mount(self):
         self.assertEqual(rb3_server.parse_mount("/xenon=http://127.0.0.1:8424"),
-                         ("/xenon/", "127.0.0.1", 8424))
+                         ("/xenon/", "127.0.0.1", 8424, None))
         self.assertEqual(rb3_server.parse_mount("xenon/=http://localhost:8424/"),
-                         ("/xenon/", "127.0.0.1", 8424))
+                         ("/xenon/", "127.0.0.1", 8424, None))
+        self.assertEqual(rb3_server.parse_mount("Home.Example/=http://127.0.0.1:8424"),
+                         ("/", "127.0.0.1", 8424, "home.example"))
+        self.assertEqual(rb3_server.parse_mount("home.example/wii=http://127.0.0.1:8421"),
+                         ("/wii/", "127.0.0.1", 8421, "home.example"))
         self.assertEqual(rb3_server.parse_mount("/=http://127.0.0.1:8424"),
-                         ("/", "127.0.0.1", 8424))
+                         ("/", "127.0.0.1", 8424, None))
         for bad in ("/xenon", "=http://127.0.0.1:1", "//=http://127.0.0.1:1",
+                    "h.example:80/=http://127.0.0.1:1", "h.example/a/b=http://127.0.0.1:1",
                     "/a/b=http://127.0.0.1:1",
                     "/api=http://127.0.0.1:1", "/x=http://192.168.8.2:80",
                     "/x=https://127.0.0.1:1", "/x=http://127.0.0.1",
