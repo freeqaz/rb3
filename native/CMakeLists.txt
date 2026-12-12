@@ -1197,6 +1197,11 @@ set(RB3_WEB_SHIMS
     # call them). Without this TU they were JS import stubs on web. The probe is
     # getenv-gated (RB3_LOADDET_PROBE) and inert by default, as on desktop.
     ${CMAKE_SOURCE_DIR}/src/rb3_loaddet_probe.cpp
+    # ProfilePicture_Wii.cpp is SDK-free (the ctor + state asserts) but the
+    # _Wii.cpp platform regex drops it, so `new ProfilePicture(pad, obj)` in
+    # BandProfile ran a JS stub instead of the ctor and left mState/mPadNum/
+    # mCallback uninitialised.
+    ${REPO_ROOT}/src/system/os/ProfilePicture_Wii.cpp
 )
 
 # Web-only fork-source filter: a handful of matched-fork TUs hit
